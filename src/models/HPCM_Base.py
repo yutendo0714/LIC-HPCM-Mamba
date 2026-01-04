@@ -5,8 +5,68 @@ import torch.nn.functional as F
 
 from einops import rearrange
 
+try:
+    from timm.models.layers import DropPath
+except ImportError:
+    # Fallback if timm is not installed; drop_path kept as identity
+    class DropPath(nn.Identity):
+        def __init__(self, drop_prob: float = 0.0):
+            super().__init__()
+
+from MambaIC.models.VSS_module import SS2D
+
 from .base import BB as basemodel
 from src.layers import PConvRB, conv2x2_down, deconv2x2_up, DWConvRB, conv1x1, conv4x4_down, deconv4x4_up
+
+class SSMBlock2D(nn.Module):
+    """
+    Lightweight 2D SSM residual block using MambaIC's SS2D.
+    Keeps BHWC LayerNorm to match SS2D expectations and returns BCHW.
+    """
+    def __init__(self, dim, d_state=8, ssm_ratio=1.5, d_conv=3, drop_path=0.0, post_norm=True):
+        super().__init__()
+        self.post_norm = post_norm
+        self.norm = nn.LayerNorm(dim)
+        self.op = SS2D(
+            d_model=dim,
+            d_state=d_state,
+            ssm_ratio=ssm_ratio,
+            dt_rank="auto",
+            act_layer=nn.SiLU,
+            d_conv=d_conv,
+            conv_bias=True,
+            dropout=0.0,
+            initialize="v0",
+            forward_type="v2",
+        )
+        self.drop_path = DropPath(drop_path) if drop_path > 0.0 else nn.Identity()
+
+    def forward(self, x):
+        # x: B,C,H,W -> SS2D expects BHWC
+        y = x.permute(0, 2, 3, 1)
+        if self.post_norm:
+            y = y + self.drop_path(self.norm(self.op(y)))
+        else:
+            y = y + self.drop_path(self.op(self.norm(y)))
+        return y.permute(0, 3, 1, 2)
+
+class SSMFusionCell(nn.Module):
+    """
+    SSM-based fusion cell to replace windowed cross-attention.
+    It fuses current context x_t and previous context h_prev via 1x1 proj -> SS2D -> 1x1 proj with residual.
+    """
+    def __init__(self, input_dim, hidden_dim, d_state=8, ssm_ratio=1.5, d_conv=3, drop_path=0.0):
+        super().__init__()
+        self.conv_in = nn.Conv2d(input_dim + hidden_dim, hidden_dim, kernel_size=1)
+        self.ssm = SSMBlock2D(dim=hidden_dim, d_state=d_state, ssm_ratio=ssm_ratio, d_conv=d_conv, drop_path=drop_path, post_norm=True)
+        self.conv_out = nn.Conv2d(hidden_dim, hidden_dim, kernel_size=1)
+
+    def forward(self, x_t, h_prev):
+        fused = torch.cat((x_t, h_prev), dim=1)
+        fused = self.conv_in(fused)
+        fused = self.ssm(fused)
+        out = self.conv_out(fused)
+        return h_prev + out
 
 class g_a(nn.Module):
     def __init__(self):
@@ -107,13 +167,16 @@ class y_spatial_prior_s1_s2(nn.Module):
             DWConvRB(M*3),
             DWConvRB(M*3),
         )
+        self.ssm = SSMBlock2D(dim=M*3, d_state=8, ssm_ratio=1.5, d_conv=3, drop_path=0.0, post_norm=True)
         self.branch_2 = nn.Sequential(
             DWConvRB(M*3),
             conv1x1(3*M,2*M),
         )
 
     def forward(self, x, quant_step):
-        return self.branch_2(self.branch_1(x)*quant_step)
+        trunk = self.branch_1(x)
+        trunk = self.ssm(trunk)
+        return self.branch_2(trunk*quant_step)
 
 class y_spatial_prior_s3(nn.Module):
     def __init__(self, M):
@@ -124,6 +187,7 @@ class y_spatial_prior_s3(nn.Module):
             DWConvRB(M*3),
             DWConvRB(M*3),
         )
+        self.ssm = SSMBlock2D(dim=M*3, d_state=8, ssm_ratio=1.5, d_conv=3, drop_path=0.0, post_norm=True)
         self.branch_2 = nn.Sequential(
             DWConvRB(M*3),
             DWConvRB(M*3),
@@ -131,7 +195,9 @@ class y_spatial_prior_s3(nn.Module):
         )
 
     def forward(self, x, quant_step):
-        return self.branch_2(self.branch_1(x)*quant_step)
+        trunk = self.branch_1(x)
+        trunk = self.ssm(trunk)
+        return self.branch_2(trunk*quant_step)
     
 class CrossAttentionCell(nn.Module):
     def __init__(self, input_dim, hidden_dim, window_size, kernel_size, num_heads=32):
@@ -190,9 +256,10 @@ class HPCM(basemodel):
             torch.nn.Parameter(torch.ones((1, M*3, 1, 1), device='cuda'), requires_grad=True) for _ in range(10)
         ]
 
-        self.attn_s1 = CrossAttentionCell(320*2, 320*2, window_size=4, kernel_size=1)
-        self.attn_s2 = CrossAttentionCell(320*2, 320*2, window_size=8, kernel_size=1)
-        self.attn_s3 = CrossAttentionCell(320*2, 320*2, window_size=8, kernel_size=1)
+        # SSM-based fusion replacing window attention
+        self.attn_s1 = SSMFusionCell(320*2, 320*2, d_state=8, ssm_ratio=1.5, d_conv=3, drop_path=0.0)
+        self.attn_s2 = SSMFusionCell(320*2, 320*2, d_state=8, ssm_ratio=1.5, d_conv=3, drop_path=0.0)
+        self.attn_s3 = SSMFusionCell(320*2, 320*2, d_state=8, ssm_ratio=1.5, d_conv=3, drop_path=0.0)
         
         self.context_net = nn.ModuleList(conv1x1(2*M,2*M) for _ in range(2))
     

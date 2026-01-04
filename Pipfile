@@ -13,6 +13,8 @@ wandb = "*"
 einops = "*"
 pybind11 = "*"
 scipy = "*"
+timm = "*"
+compressai = "*"
 
 [dev-packages]
 

@@ -241,7 +241,7 @@ def parse_args(argv):
         help="Bit-rate distortion parameter (default: %(default)s)",
     )
     parser.add_argument(
-        "-bs", "--batch-size", type=int, default=32, help="Batch size (default: %(default)s)"
+        "-bs", "--batch-size", type=int, default=16, help="Batch size (default: %(default)s)"
     )
     parser.add_argument(
         "--test-batch-size",
@@ -344,10 +344,14 @@ def main(argv):
     net = net.to(device)
     wandb.watch(net, log="all", log_freq=100)
 
+    # Learning rate scheduler adjusted for batch size 16
+    # When batch size is halved (32->16), learning rate is also halved
+    # Original schedule: 1e-4 -> 3e-5 -> 1e-5 -> 1e-6 at epochs 2750, 2850, 2950
+    # Adjusted for batch size 16: 5e-5 -> 1.5e-5 -> 5e-6 -> 5e-7
     lr_scheduler = lambda x : \
-    1e-4 if x < 2750 else (
-        3e-5 if x < 2850 else (
-            1e-5 if x < 2950 else 1e-6
+    5e-5 if x < 2750 else (
+        1.5e-5 if x < 2850 else (
+            5e-6 if x < 2950 else 5e-7
         )
     )
 
@@ -359,7 +363,7 @@ def main(argv):
     if args.cuda and torch.cuda.device_count() > 1:
         net = CustomDataParallel(net)
 
-    optimizer = optim.Adam(net.parameters(), lr=1e-4)
+    optimizer = optim.Adam(net.parameters(), lr=5e-5)
     criterion = RateDistortionLoss(lmbda=args.lmbda)
 
     best_loss = float("inf")
