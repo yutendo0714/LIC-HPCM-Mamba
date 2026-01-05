@@ -149,7 +149,8 @@ class y_spatial_prior_s1_s2(nn.Module):
             DWConvRB(M*3),
             DWConvRB(M*3),
         )
-        self.ssm = SSMBlock2D(dim=M*3, d_state=8, ssm_ratio=1.5, d_conv=3, drop_path=0.0, post_norm=True)
+        # Optimized for low-resolution: enhanced state space
+        self.ssm = SSMBlock2D(dim=M*3, d_state=12, ssm_ratio=1.8, d_conv=3, drop_path=0.0, post_norm=True)
         self.branch_2 = nn.Sequential(
             DWConvRB(M*3),
             conv1x1(3*M,2*M),
@@ -169,7 +170,9 @@ class y_spatial_prior_s3(nn.Module):
             DWConvRB(M*3),
             DWConvRB(M*3),
         )
-        self.ssm = SSMBlock2D(dim=M*3, d_state=8, ssm_ratio=1.5, d_conv=3, drop_path=0.0, post_norm=True)
+        # Two-layer SSM for high-resolution entropy modeling
+        self.ssm1 = SSMBlock2D(dim=M*3, d_state=8, ssm_ratio=1.5, d_conv=3, drop_path=0.0, post_norm=True)
+        self.ssm2 = SSMBlock2D(dim=M*3, d_state=6, ssm_ratio=1.2, d_conv=3, drop_path=0.0, post_norm=True)
         self.branch_2 = nn.Sequential(
             DWConvRB(M*3),
             DWConvRB(M*3),
@@ -178,7 +181,8 @@ class y_spatial_prior_s3(nn.Module):
 
     def forward(self, x, quant_step):
         trunk = self.branch_1(x)
-        trunk = self.ssm(trunk)
+        trunk = self.ssm1(trunk)
+        trunk = self.ssm2(trunk)
         return self.branch_2(trunk*quant_step)
     
 class CrossAttentionCell(nn.Module):
@@ -241,9 +245,12 @@ class HPCM(basemodel):
         self.attn_s1 = CrossAttentionCell(320*2, 320*2, window_size=4, kernel_size=1)
         self.attn_s2 = CrossAttentionCell(320*2, 320*2, window_size=8, kernel_size=1)
         self.attn_s3 = CrossAttentionCell(320*2, 320*2, window_size=8, kernel_size=1)
-        # Pre-conditioning of KV context with 2D SSM before window attention
-        self.context_ssm_s1 = SSMBlock2D(dim=2*M, d_state=8, ssm_ratio=1.5, d_conv=3, drop_path=0.0, post_norm=True)
-        self.context_ssm_s2 = SSMBlock2D(dim=2*M, d_state=8, ssm_ratio=1.5, d_conv=3, drop_path=0.0, post_norm=True)
+        # Scale-optimized pre-conditioning of KV context with 2D SSM
+        # s1: Low-res, larger receptive field
+        self.context_ssm_s1 = SSMBlock2D(dim=2*M, d_state=16, ssm_ratio=2.0, d_conv=5, drop_path=0.05, post_norm=True)
+        # s2: Mid-res, balanced
+        self.context_ssm_s2 = SSMBlock2D(dim=2*M, d_state=12, ssm_ratio=1.8, d_conv=3, drop_path=0.03, post_norm=True)
+        # s3: High-res, local emphasis
         self.context_ssm_s3 = SSMBlock2D(dim=2*M, d_state=8, ssm_ratio=1.5, d_conv=3, drop_path=0.0, post_norm=True)
         
         self.context_net = nn.ModuleList(conv1x1(2*M,2*M) for _ in range(2))

@@ -149,7 +149,8 @@ class y_spatial_prior_s1_s2(nn.Module):
             DWConvRB(M*3),
             DWConvRB(M*3),
         )
-        self.ssm = SSMBlock2D(dim=M*3, d_state=8, ssm_ratio=1.5, d_conv=3, drop_path=0.0, post_norm=True)
+        # Optimized for low-resolution scales (s1/s2): larger state space
+        self.ssm = SSMBlock2D(dim=M*3, d_state=12, ssm_ratio=1.8, d_conv=3, drop_path=0.0, post_norm=True)
         self.branch_2 = nn.Sequential(
             DWConvRB(M*3),
             conv1x1(3*M,2*M),
@@ -169,7 +170,9 @@ class y_spatial_prior_s3(nn.Module):
             DWConvRB(M*3),
             DWConvRB(M*3),
         )
-        self.ssm = SSMBlock2D(dim=M*3, d_state=8, ssm_ratio=1.5, d_conv=3, drop_path=0.0, post_norm=True)
+        # Two-layer SSM for high-resolution scale: deeper long-range context
+        self.ssm1 = SSMBlock2D(dim=M*3, d_state=8, ssm_ratio=1.5, d_conv=3, drop_path=0.0, post_norm=True)
+        self.ssm2 = SSMBlock2D(dim=M*3, d_state=6, ssm_ratio=1.2, d_conv=3, drop_path=0.0, post_norm=True)
         self.branch_2 = nn.Sequential(
             DWConvRB(M*3),
             DWConvRB(M*3),
@@ -178,7 +181,8 @@ class y_spatial_prior_s3(nn.Module):
 
     def forward(self, x, quant_step):
         trunk = self.branch_1(x)
-        trunk = self.ssm(trunk)
+        trunk = self.ssm1(trunk)
+        trunk = self.ssm2(trunk)  # Second layer for enhanced modeling
         return self.branch_2(trunk*quant_step)
     
 class CrossAttentionCell(nn.Module):

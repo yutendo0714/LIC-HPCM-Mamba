@@ -52,21 +52,54 @@ class SSMBlock2D(nn.Module):
 
 class SSMFusionCell(nn.Module):
     """
-    SSM-based fusion cell to replace windowed cross-attention.
-    It fuses current context x_t and previous context h_prev via 1x1 proj -> SS2D -> 1x1 proj with residual.
+    Unified SSM-based fusion cell with optional preprocessing and adaptive gating.
+    Efficiently combines context preprocessing and fusion in a single module.
     """
-    def __init__(self, input_dim, hidden_dim, d_state=8, ssm_ratio=1.5, d_conv=3, drop_path=0.0):
+    def __init__(self, input_dim, hidden_dim, d_state=8, ssm_ratio=1.5, d_conv=3, drop_path=0.0, 
+                 use_preprocess=False, preprocess_d_state=None, use_gate=True):
         super().__init__()
+        self.use_preprocess = use_preprocess
+        self.use_gate = use_gate
+        
+        # Optional preprocessing SSM for KV context
+        if self.use_preprocess:
+            self.preprocess_ssm = SSMBlock2D(
+                dim=hidden_dim, 
+                d_state=preprocess_d_state or d_state, 
+                ssm_ratio=ssm_ratio * 0.8,  # Lighter preprocessing
+                d_conv=d_conv, 
+                drop_path=drop_path * 0.5, 
+                post_norm=True
+            )
+        
         self.conv_in = nn.Conv2d(input_dim + hidden_dim, hidden_dim, kernel_size=1)
         self.ssm = SSMBlock2D(dim=hidden_dim, d_state=d_state, ssm_ratio=ssm_ratio, d_conv=d_conv, drop_path=drop_path, post_norm=True)
         self.conv_out = nn.Conv2d(hidden_dim, hidden_dim, kernel_size=1)
+        
+        # Adaptive gating mechanism
+        if self.use_gate:
+            self.gate = nn.Sequential(
+                nn.Conv2d(hidden_dim * 2, hidden_dim, kernel_size=1),
+                nn.SiLU(),
+                nn.Conv2d(hidden_dim, hidden_dim, kernel_size=1),
+                nn.Sigmoid()
+            )
 
     def forward(self, x_t, h_prev):
+        # Optional preprocessing of h_prev
+        if self.use_preprocess:
+            h_prev = self.preprocess_ssm(h_prev)
+        
         fused = torch.cat((x_t, h_prev), dim=1)
         fused = self.conv_in(fused)
         fused = self.ssm(fused)
         out = self.conv_out(fused)
-        return h_prev + out
+        
+        if self.use_gate:
+            gate_weight = self.gate(torch.cat([out, h_prev], dim=1))
+            return out * gate_weight + h_prev * (1 - gate_weight)
+        else:
+            return h_prev + out
 
 class g_a(nn.Module):
     def __init__(self):
@@ -167,7 +200,8 @@ class y_spatial_prior_s1_s2(nn.Module):
             DWConvRB(M*3),
             DWConvRB(M*3),
         )
-        self.ssm = SSMBlock2D(dim=M*3, d_state=8, ssm_ratio=1.5, d_conv=3, drop_path=0.0, post_norm=True)
+        # Optimized for low-resolution scales
+        self.ssm = SSMBlock2D(dim=M*3, d_state=12, ssm_ratio=1.8, d_conv=3, drop_path=0.0, post_norm=True)
         self.branch_2 = nn.Sequential(
             DWConvRB(M*3),
             conv1x1(3*M,2*M),
@@ -187,7 +221,9 @@ class y_spatial_prior_s3(nn.Module):
             DWConvRB(M*3),
             DWConvRB(M*3),
         )
-        self.ssm = SSMBlock2D(dim=M*3, d_state=8, ssm_ratio=1.5, d_conv=3, drop_path=0.0, post_norm=True)
+        # Two-layer SSM for high-resolution scale
+        self.ssm1 = SSMBlock2D(dim=M*3, d_state=8, ssm_ratio=1.5, d_conv=3, drop_path=0.0, post_norm=True)
+        self.ssm2 = SSMBlock2D(dim=M*3, d_state=6, ssm_ratio=1.2, d_conv=3, drop_path=0.0, post_norm=True)
         self.branch_2 = nn.Sequential(
             DWConvRB(M*3),
             DWConvRB(M*3),
@@ -196,7 +232,8 @@ class y_spatial_prior_s3(nn.Module):
 
     def forward(self, x, quant_step):
         trunk = self.branch_1(x)
-        trunk = self.ssm(trunk)
+        trunk = self.ssm1(trunk)
+        trunk = self.ssm2(trunk)  # Enhanced modeling
         return self.branch_2(trunk*quant_step)
     
 class CrossAttentionCell(nn.Module):
@@ -256,14 +293,16 @@ class HPCM(basemodel):
             torch.nn.Parameter(torch.ones((1, M*3, 1, 1), device='cuda'), requires_grad=True) for _ in range(10)
         ]
 
-        # SSM-based fusion replacing window attention
-        self.attn_s1 = SSMFusionCell(320*2, 320*2, d_state=8, ssm_ratio=1.5, d_conv=3, drop_path=0.0)
-        self.attn_s2 = SSMFusionCell(320*2, 320*2, d_state=8, ssm_ratio=1.5, d_conv=3, drop_path=0.0)
-        self.attn_s3 = SSMFusionCell(320*2, 320*2, d_state=8, ssm_ratio=1.5, d_conv=3, drop_path=0.0)
-        # Pre-conditioning of KV context with 2D SSM before window attention
-        self.context_ssm_s1 = SSMBlock2D(dim=2*M, d_state=8, ssm_ratio=1.5, d_conv=3, drop_path=0.0, post_norm=True)
-        self.context_ssm_s2 = SSMBlock2D(dim=2*M, d_state=8, ssm_ratio=1.5, d_conv=3, drop_path=0.0, post_norm=True)
-        self.context_ssm_s3 = SSMBlock2D(dim=2*M, d_state=8, ssm_ratio=1.5, d_conv=3, drop_path=0.0, post_norm=True)
+        # Unified SSM-based fusion with integrated preprocessing (more efficient than separate modules)
+        # s1: Low resolution - preprocessing enabled for global context
+        self.attn_s1 = SSMFusionCell(320*2, 320*2, d_state=16, ssm_ratio=2.0, d_conv=5, drop_path=0.1, 
+                                     use_preprocess=True, preprocess_d_state=12, use_gate=True)
+        # s2: Medium resolution - balanced preprocessing
+        self.attn_s2 = SSMFusionCell(320*2, 320*2, d_state=12, ssm_ratio=1.8, d_conv=3, drop_path=0.05, 
+                                     use_preprocess=True, preprocess_d_state=10, use_gate=True)
+        # s3: High resolution - minimal preprocessing for efficiency
+        self.attn_s3 = SSMFusionCell(320*2, 320*2, d_state=8, ssm_ratio=1.5, d_conv=3, drop_path=0.0, 
+                                     use_preprocess=False, use_gate=True)
         
         self.context_net = nn.ModuleList(conv1x1(2*M,2*M) for _ in range(2))
     
@@ -347,7 +386,7 @@ class HPCM(basemodel):
                 y_hat_so_far = torch.sum(torch.stack(y_hat_list_s1), dim=0)
                 params = torch.cat((context_next, y_hat_so_far), dim=1)
                 context = y_spatial_prior_s1(y_spatial_prior_adaptor_list_s1[i - 1](params), adaptive_params_list[i - 1])
-                context_next = self.context_ssm_s1(context_next)
+                # SSMFusionCell now handles preprocessing internally
                 context_next = self.attn_s1(context, context_next)
                 scales, means = context.chunk(2, 1)
                 y_res_1, y_q_1, y_hat_1, s_hat_1 = self.process_with_mask(y_s1, scales, means, mask_list[i])
@@ -395,7 +434,7 @@ class HPCM(basemodel):
             y_hat_so_far = torch.sum(torch.stack(y_hat_list_s2), dim=0)
             params = torch.cat((context_next, y_hat_so_far), dim=1)
             context = y_spatial_prior_s2(y_spatial_prior_adaptor_list_s2[i - 1](params), adaptive_params_list[i + 1])
-            context_next = self.context_ssm_s2(context_next)
+            # SSMFusionCell now handles preprocessing internally
             context_next = self.attn_s2(context, context_next)
             scales, means = context.chunk(2, 1)
             y_res_1, y_q_1, y_hat_1, s_hat_1 = self.process_with_mask(y_s2, scales, means, mask_list[i])
@@ -442,7 +481,7 @@ class HPCM(basemodel):
             y_hat_so_far = torch.sum(torch.stack(y_hat_list_s3), dim=0)
             params = torch.cat((context_next, y_hat_so_far), dim=1)
             context = y_spatial_prior_s3(y_spatial_prior_adaptor_list_s3[i - 1](params), adaptive_params_list[i + 4])
-            context_next = self.context_ssm_s3(context_next)
+            # SSMFusionCell now handles preprocessing internally
             context_next = self.attn_s3(context, context_next)
             scales, means = context.chunk(2, 1)
             y_res_1, y_q_1, y_hat_1, s_hat_1 = self.process_with_mask(y, scales, means, mask_list[i])
@@ -567,7 +606,6 @@ class HPCM(basemodel):
             else:
                 params = torch.cat((context_next, y_hat_so_far), dim=1)
                 context = y_spatial_prior_s1(y_spatial_prior_adaptor_list_s1[i - 1](params), adaptive_params_list[i - 1])
-                context_next = self.context_ssm_s1(context_next)
                 context_next = self.attn_s1(context, context_next)
                 scales, means = context.chunk(2, 1)
                 scales_r = self.combine_for_writing_s1(scales * mask_list[i])
@@ -596,7 +634,6 @@ class HPCM(basemodel):
         for i in range(3):
             params = torch.cat((context_next, y_hat_so_far), dim=1)
             context = y_spatial_prior_s2(y_spatial_prior_adaptor_list_s2[i - 1](params), adaptive_params_list[i + 1])
-            context_next = self.context_ssm_s2(context_next)
             context_next = self.attn_s2(context, context_next)
             scales, means = context.chunk(2, 1)
             scales_r = self.combine_for_writing_s2(scales * mask_list[i])
@@ -624,7 +661,6 @@ class HPCM(basemodel):
         for i in range(6):
             params = torch.cat((context_next, y_hat_so_far), dim=1)
             context = y_spatial_prior_s3(y_spatial_prior_adaptor_list_s3[i - 1](params), adaptive_params_list[i + 4])
-            context_next = self.context_ssm_s3(context_next)
             context_next = self.attn_s3(context, context_next)
             scales, means = context.chunk(2, 1)
             scales_r = self.combine_for_writing_s3(scales * mask_list[i])
