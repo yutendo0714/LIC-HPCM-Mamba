@@ -52,21 +52,39 @@ class SSMBlock2D(nn.Module):
 
 class SSMFusionCell(nn.Module):
     """
-    SSM-based fusion cell to replace windowed cross-attention.
-    It fuses current context x_t and previous context h_prev via 1x1 proj -> SS2D -> 1x1 proj with residual.
+    Enhanced SSM-based fusion cell with adaptive gating mechanism.
+    Fuses current context x_t and previous context h_prev via:
+    1x1 proj -> SS2D -> 1x1 proj -> Gated residual fusion
     """
-    def __init__(self, input_dim, hidden_dim, d_state=8, ssm_ratio=1.5, d_conv=3, drop_path=0.0):
+    def __init__(self, input_dim, hidden_dim, d_state=8, ssm_ratio=1.5, d_conv=3, drop_path=0.0, use_gate=True):
         super().__init__()
+        self.use_gate = use_gate
+        
         self.conv_in = nn.Conv2d(input_dim + hidden_dim, hidden_dim, kernel_size=1)
         self.ssm = SSMBlock2D(dim=hidden_dim, d_state=d_state, ssm_ratio=ssm_ratio, d_conv=d_conv, drop_path=drop_path, post_norm=True)
         self.conv_out = nn.Conv2d(hidden_dim, hidden_dim, kernel_size=1)
+        
+        # Adaptive gating mechanism for dynamic fusion
+        if self.use_gate:
+            self.gate = nn.Sequential(
+                nn.Conv2d(hidden_dim * 2, hidden_dim, kernel_size=1),
+                nn.SiLU(),
+                nn.Conv2d(hidden_dim, hidden_dim, kernel_size=1),
+                nn.Sigmoid()
+            )
 
     def forward(self, x_t, h_prev):
         fused = torch.cat((x_t, h_prev), dim=1)
         fused = self.conv_in(fused)
         fused = self.ssm(fused)
         out = self.conv_out(fused)
-        return h_prev + out
+        
+        if self.use_gate:
+            # Adaptive gating: dynamically weight SSM output vs. residual
+            gate_weight = self.gate(torch.cat([out, h_prev], dim=1))
+            return out * gate_weight + h_prev * (1 - gate_weight)
+        else:
+            return h_prev + out
 
 class g_a(nn.Module):
     def __init__(self):
@@ -187,7 +205,9 @@ class y_spatial_prior_s3(nn.Module):
             DWConvRB(M*3),
             DWConvRB(M*3),
         )
-        self.ssm = SSMBlock2D(dim=M*3, d_state=8, ssm_ratio=1.5, d_conv=3, drop_path=0.0, post_norm=True)
+        # Two-layer SSM for enhanced long-range modeling at high resolution
+        self.ssm1 = SSMBlock2D(dim=M*3, d_state=8, ssm_ratio=1.5, d_conv=3, drop_path=0.0, post_norm=True)
+        self.ssm2 = SSMBlock2D(dim=M*3, d_state=6, ssm_ratio=1.2, d_conv=3, drop_path=0.0, post_norm=True)
         self.branch_2 = nn.Sequential(
             DWConvRB(M*3),
             DWConvRB(M*3),
@@ -196,7 +216,8 @@ class y_spatial_prior_s3(nn.Module):
 
     def forward(self, x, quant_step):
         trunk = self.branch_1(x)
-        trunk = self.ssm(trunk)
+        trunk = self.ssm1(trunk)  # First SSM layer
+        trunk = self.ssm2(trunk)  # Second SSM layer for deeper context
         return self.branch_2(trunk*quant_step)
     
 class CrossAttentionCell(nn.Module):
@@ -256,10 +277,13 @@ class HPCM(basemodel):
             torch.nn.Parameter(torch.ones((1, M*3, 1, 1), device='cuda'), requires_grad=True) for _ in range(10)
         ]
 
-        # SSM-based fusion replacing window attention
-        self.attn_s1 = SSMFusionCell(320*2, 320*2, d_state=8, ssm_ratio=1.5, d_conv=3, drop_path=0.0)
-        self.attn_s2 = SSMFusionCell(320*2, 320*2, d_state=8, ssm_ratio=1.5, d_conv=3, drop_path=0.0)
-        self.attn_s3 = SSMFusionCell(320*2, 320*2, d_state=8, ssm_ratio=1.5, d_conv=3, drop_path=0.0)
+        # Scale-specific optimized SSM-based fusion
+        # s1: Low resolution (H/4 × W/4) - larger receptive field for global dependencies
+        self.attn_s1 = SSMFusionCell(320*2, 320*2, d_state=16, ssm_ratio=2.0, d_conv=5, drop_path=0.1, use_gate=True)
+        # s2: Medium resolution (H/2 × W/2) - balanced global-local modeling
+        self.attn_s2 = SSMFusionCell(320*2, 320*2, d_state=12, ssm_ratio=1.8, d_conv=3, drop_path=0.05, use_gate=True)
+        # s3: High resolution (H × W) - local texture emphasis
+        self.attn_s3 = SSMFusionCell(320*2, 320*2, d_state=8, ssm_ratio=1.5, d_conv=3, drop_path=0.0, use_gate=True)
         
         self.context_net = nn.ModuleList(conv1x1(2*M,2*M) for _ in range(2))
     
